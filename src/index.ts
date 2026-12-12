@@ -3,10 +3,14 @@ import { neon } from '@neondatabase/serverless';
 import { syncSetSession } from './set-sync';
 import { detectSession, getYangonClock, sleep } from './time';
 import type { D2D3Row, Env, SessionType, SyncQueueMessage } from './types';
+import { fetchAndParseSet, syncSetSession } from './set-sync';
+import { detectSession, getLatestReadMode, getYangonClock, sleep } from './time';
+import type { D2D3Row, Env, SessionType, SyncQueueMessage } from './types';
 
 const INITIAL_DELAY_MS = 30_000;
 const POLL_INTERVAL_MS = 3_000;
 const MANUAL_TEST_MAX_ITERATIONS = 5;
+const LIVE_CACHE_SECONDS = 2; // Set to 1 for 1s cache updates, or 5 for 5s cache updates
 
 const app = new Hono<{ Bindings: Env }>();
 
@@ -22,26 +26,126 @@ app.get('/health', (c) => c.json({ status: 'ok', timestamp: Date.now() }));
 
 app.get('/api/records/latest', async (c) => {
 	const cache = caches.default;
-	const cacheKey = new Request(c.req.url, { method: 'GET' });
-	const cached = await cache.match(cacheKey);
-	if (cached) return cached;
+	const clock = getYangonClock();
+	const mode = getLatestReadMode(clock);
+	const frozenCacheKey = new Request(new URL('/api/records/latest?mode=frozen', c.req.url).toString(), { method: 'GET' });
 
-	const sql = neon(c.env.DATABASE_URL);
-	const rows = (await sql`
-		SELECT * FROM d2d3_records ORDER BY date DESC, id DESC LIMIT 1
-	`) as D2D3Row[];
+	// 1. 12:00:00–12:01:07 & 16:29:00–16:30:07 -> store on DB and update cache on every request
+	if (mode === 'sync-window') {
+		const session = detectSession(clock);
+		if (session) {
+			try {
+				const saved = await syncSetSession(c.env, session, clock, c.req.url);
+				return c.json(
+					{
+						data: saved,
+						source: 'db-synced',
+						mode,
+						yangonTime: `${clock.date} ${clock.time}`,
+						cachedAt: new Date().toISOString(),
+					},
+					200,
+				);
+			} catch (err) {
+				console.error('sync-window write failed, falling back to frozen cache:', err);
+			}
+		}
 
-	const ttl = Number(c.env.LATEST_CACHE_TTL || 3600);
-	const res = new Response(JSON.stringify({ data: rows[0] ?? null, cachedAt: new Date().toISOString() }), {
-		status: 200,
-		headers: {
-			'Content-Type': 'application/json',
-			'Cache-Control': `public, max-age=${ttl}`,
-		},
-	});
+		const cached = await cache.match(frozenCacheKey);
+		if (cached) return cached;
+	}
 
-	c.executionCtx.waitUntil(cache.put(cacheKey, res.clone()));
-	return res;
+	// 2. 12:01:08–13:00:00 & 16:30:08–17:30:00 -> return the cached result from the sync window
+	if (mode === 'frozen') {
+		const cached = await cache.match(frozenCacheKey);
+		if (cached) return cached;
+
+		// Cache miss fallback: read from DB (no write) and populate ?mode=frozen cache
+		const sql = neon(c.env.DATABASE_URL);
+		const rows = (await sql`
+			SELECT * FROM d2d3_records ORDER BY date DESC, id DESC LIMIT 1
+		`) as D2D3Row[];
+
+		const ttl = Number(c.env.LATEST_CACHE_TTL || 3600);
+		const fallbackRes = new Response(
+			JSON.stringify({
+				data: rows[0] ?? null,
+				source: 'db-readonly-fallback',
+				mode,
+				yangonTime: `${clock.date} ${clock.time}`,
+				cachedAt: new Date().toISOString(),
+			}),
+			{
+				status: 200,
+				headers: {
+					'Content-Type': 'application/json',
+					'Cache-Control': `public, max-age=${ttl}`,
+				},
+			},
+		);
+
+		c.executionCtx.waitUntil(cache.put(frozenCacheKey, fallbackRes.clone()));
+		return fallbackRes;
+	}
+
+	// 3. Otherwise -> live scrape from set.or.th, cache for 1–5s, do NOT store on DB
+	const liveCacheKey = new Request(new URL('/api/records/latest?mode=live-cache', c.req.url).toString(), { method: 'GET' });
+
+	const cachedLive = await cache.match(liveCacheKey);
+	if (cachedLive) return cachedLive;
+
+	try {
+		const parsed = await fetchAndParseSet();
+		const sessionHint: SessionType = clock.secondsSinceMidnight < 13 * 3600 ? 'am' : 'pm';
+
+		const liveRes = new Response(
+			JSON.stringify({
+				data: {
+					date: clock.date,
+					day: clock.day,
+					session: sessionHint,
+					time: clock.time,
+					d2: parsed.d2,
+					d3: parsed.d3,
+					set_last: parsed.setLast,
+					set_value: parsed.setValue,
+				},
+				source: 'set-live-cache',
+				mode,
+				cacheTtlSeconds: LIVE_CACHE_SECONDS,
+				yangonTime: `${clock.date} ${clock.time}`,
+				cachedAt: new Date().toISOString(),
+			}),
+			{
+				status: 200,
+				headers: {
+					'Content-Type': 'application/json',
+					'Cache-Control': `public, max-age=${LIVE_CACHE_SECONDS}`,
+				},
+			},
+		);
+
+		c.executionCtx.waitUntil(cache.put(liveCacheKey, liveRes.clone()));
+		return liveRes;
+	} catch (err) {
+		console.error('Live SET scrape failed, falling back to latest DB row:', err);
+
+		const sql = neon(c.env.DATABASE_URL);
+		const rows = (await sql`
+			SELECT * FROM d2d3_records ORDER BY date DESC, id DESC LIMIT 1
+		`) as D2D3Row[];
+
+		return c.json(
+			{
+				data: rows[0] ?? null,
+				source: 'db-error-fallback',
+				mode,
+				yangonTime: `${clock.date} ${clock.time}`,
+				cachedAt: new Date().toISOString(),
+			},
+			200,
+		);
+	}
 });
 
 app.get('/api/records', async (c) => {

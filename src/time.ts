@@ -1,5 +1,7 @@
 import type { SessionType, YangonClock } from './types';
 
+export type LatestReadMode = 'sync-window' | 'frozen' | 'live-cache';
+
 export const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
 export function getYangonClock(now = new Date()): YangonClock {
@@ -53,22 +55,34 @@ export function detectSession(clock: YangonClock): SessionType | null {
 
 	const amStart = toSeconds('12:00:00');
 	const amEnd = toSeconds('12:01:07');
-	if (clock.secondsSinceMidnight > amStart && clock.secondsSinceMidnight <= amEnd) {
+	if (clock.secondsSinceMidnight >= amStart && clock.secondsSinceMidnight <= amEnd) {
 		return 'am';
 	}
 
 	const pmStart = toSeconds('16:29:00');
 	const pmEnd = toSeconds('16:30:07');
-	if (clock.secondsSinceMidnight > pmStart && clock.secondsSinceMidnight <= pmEnd) {
+	if (clock.secondsSinceMidnight >= pmStart && clock.secondsSinceMidnight <= pmEnd) {
 		return 'pm';
 	}
 
-	//for testing
-	// const pmStart1 = toSeconds('21:02:00');
-	// const pmEnd1 = toSeconds('21:03:07');
-	// if (clock.secondsSinceMidnight > pmStart1 && clock.secondsSinceMidnight <= pmEnd1) {
-	// 	return 'pm';
-	// }
-
 	return null;
+}
+
+export function getLatestReadMode(clock: YangonClock): LatestReadMode {
+	if (!clock.isWeekday) return 'live-cache';
+
+	const s = clock.secondsSinceMidnight;
+
+	// 1. Active DB + Cache sync windows: 12:00:00–12:01:07 and 16:29:00–16:30:07
+	if ((s >= toSeconds('12:00:00') && s <= toSeconds('12:01:07')) || (s >= toSeconds('16:29:00') && s <= toSeconds('16:30:07'))) {
+		return 'sync-window';
+	}
+
+	// 2. Post-sync frozen windows: 12:01:08–13:00:00 and 16:30:08–17:30:00
+	if ((s >= toSeconds('12:01:08') && s <= toSeconds('13:00:00')) || (s >= toSeconds('16:30:08') && s <= toSeconds('17:30:00'))) {
+		return 'frozen';
+	}
+
+	// 3. All other times: live scrape from set.or.th with 1–5s edge cache, no DB write
+	return 'live-cache';
 }

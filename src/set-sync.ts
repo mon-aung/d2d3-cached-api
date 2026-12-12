@@ -88,7 +88,9 @@ export async function refreshCaches(
 	knownLatest?: D2D3Row | null,
 ): Promise<void> {
 	const cache = caches.default;
-	const latestKey = new Request(new URL('/api/records/latest', originUrl).toString(), { method: 'GET' });
+	const frozenKey = new Request(new URL('/api/records/latest?mode=frozen', originUrl).toString(), {
+		method: 'GET',
+	});
 	const allKey = new Request(new URL('/api/records', originUrl).toString(), { method: 'GET' });
 	const ttl = Number(env.LATEST_CACHE_TTL || 3600);
 
@@ -104,9 +106,10 @@ export async function refreshCaches(
 		latest = rows[0] ?? null;
 	}
 
-	const latestResponse = new Response(
+	const frozenResponse = new Response(
 		JSON.stringify({
 			data: latest,
+			source: 'db-synced',
 			cachedAt: new Date().toISOString(),
 		}),
 		{
@@ -118,7 +121,7 @@ export async function refreshCaches(
 		},
 	);
 
-	await Promise.all([cache.put(latestKey, latestResponse), cache.delete(allKey)]);
+	await Promise.all([cache.put(frozenKey, frozenResponse), cache.delete(allKey)]);
 }
 
 export async function syncSetSession(env: Env, session: SessionType, clock: YangonClock, originUrl?: string): Promise<D2D3Row> {
