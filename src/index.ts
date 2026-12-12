@@ -148,21 +148,133 @@ app.get('/api/records/latest', async (c) => {
 	}
 });
 
+//sample request
+// /api/records ? period = week & page=1 & limit=10
+// /api/records?period=month&session=am
+// / api / records ? year = 2026 & month=12 & session=pm & page=1 & limit=20
+// /api/records?year=2026&page=2&limit=50
+
 app.get('/api/records', async (c) => {
 	const cache = caches.default;
-	const cacheKey = new Request(c.req.url, { method: 'GET' });
+	const url = new URL(c.req.url);
+
+	// Parse & sanitize pagination
+	const page = Math.max(1, Number.parseInt(url.searchParams.get('page') || '1', 10) || 1);
+	const limit = Math.min(100, Math.max(1, Number.parseInt(url.searchParams.get('limit') || '20', 10) || 20));
+	const offset = (page - 1) * limit;
+
+	// Parse & sanitize filters
+	const rawPeriod = url.searchParams.get('period')?.toLowerCase();
+	const period = rawPeriod === 'week' || rawPeriod === 'month' || rawPeriod === 'year' ? rawPeriod : undefined;
+
+	const rawSession = url.searchParams.get('session')?.toLowerCase();
+	const session = rawSession === 'am' || rawSession === 'pm' ? rawSession : undefined;
+
+	const rawYear = url.searchParams.get('year');
+	const year = rawYear && /^\d{4}$/.test(rawYear) ? Number.parseInt(rawYear, 10) : undefined;
+
+	const rawMonth = url.searchParams.get('month');
+	const month = rawMonth && /^(0?[1-9]|1[0-2])$/.test(rawMonth) ? Number.parseInt(rawMonth, 10) : undefined;
+
+	// Build canonical cache key so parameter order doesn't miss cache
+	const canonicalUrl = new URL(`${url.origin}${url.pathname}`);
+	canonicalUrl.searchParams.set('page', String(page));
+	canonicalUrl.searchParams.set('limit', String(limit));
+	if (period) canonicalUrl.searchParams.set('period', period);
+	if (session) canonicalUrl.searchParams.set('session', session);
+	if (year) canonicalUrl.searchParams.set('year', String(year));
+	if (month) canonicalUrl.searchParams.set('month', String(month));
+
+	const cacheKey = new Request(canonicalUrl.toString(), { method: 'GET' });
 	const cached = await cache.match(cacheKey);
 	if (cached) return cached;
 
+	const clock = getYangonClock(); // YYYY-MM-DD in Asia/Yangon
 	const sql = neon(c.env.DATABASE_URL);
-	const rows = (await sql`
-		SELECT * FROM d2d3_records ORDER BY date DESC, id DESC
-	`) as D2D3Row[];
 
+	// Dynamic WHERE clauses with parameterized values
+	const conditions: string[] = [];
+	const params: unknown[] = [];
+
+	if (session === 'am') {
+		conditions.push('is_am = 1');
+	} else if (session === 'pm') {
+		conditions.push('is_pm = 1');
+	}
+
+	if (period === 'week') {
+		// Current ISO week (Monday–Sunday) anchored to Asia/Yangon date
+		params.push(clock.date);
+		conditions.push(`date >= date_trunc('week', $${params.length}::date)::date`);
+		conditions.push(`date < (date_trunc('week', $${params.length}::date) + interval '7 days')::date`);
+	} else if (period === 'month') {
+		params.push(clock.date);
+		conditions.push(`date_trunc('month', date) = date_trunc('month', $${params.length}::date)`);
+	} else if (period === 'year') {
+		params.push(clock.date);
+		conditions.push(`date_trunc('year', date) = date_trunc('year', $${params.length}::date)`);
+	}
+
+	if (year !== undefined) {
+		params.push(year);
+		conditions.push(`EXTRACT(YEAR FROM date) = $${params.length}`);
+	}
+
+	if (month !== undefined) {
+		params.push(month);
+		conditions.push(`EXTRACT(MONTH FROM date) = $${params.length}`);
+		// Default to current Yangon year if month is passed without explicit year or period
+		if (year === undefined && period !== 'year') {
+			const currentYangonYear = Number.parseInt(clock.date.slice(0, 4), 10);
+			params.push(currentYangonYear);
+			conditions.push(`EXTRACT(YEAR FROM date) = $${params.length}`);
+		}
+	}
+
+	const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+
+	const countQuery = `SELECT COUNT(*)::int AS total FROM d2d3_records ${whereClause}`;
+	const countRows = (await sql.query(countQuery, params)) as Array<{ total: number }>;
+	const total = countRows[0]?.total ?? 0;
+
+	const dataParams = [...params, limit, offset];
+	const dataQuery = `
+		SELECT *
+		FROM d2d3_records
+		${whereClause}
+		ORDER BY date DESC, id DESC
+		LIMIT $${dataParams.length - 1}
+		OFFSET $${dataParams.length}
+	`;
+	const rows = (await sql.query(dataQuery, dataParams)) as D2D3Row[];
+
+	const totalPages = Math.max(1, Math.ceil(total / limit));
 	const ttl = Number(c.env.ALL_CACHE_TTL || 300);
-	const res = c.json({ count: rows.length, data: rows, cachedAt: new Date().toISOString() }, 200, {
-		'Cache-Control': `public, max-age=${ttl}`,
-	});
+
+	const res = c.json(
+		{
+			data: rows,
+			pagination: {
+				page,
+				limit,
+				total,
+				totalPages,
+				hasNext: page < totalPages,
+				hasPrev: page > 1,
+			},
+			filters: {
+				period: period ?? null,
+				year: year ?? null,
+				month: month ?? null,
+				session: session ?? null,
+			},
+			cachedAt: new Date().toISOString(),
+		},
+		200,
+		{
+			'Cache-Control': `public, max-age=${ttl}`,
+		},
+	);
 
 	c.executionCtx.waitUntil(cache.put(cacheKey, res.clone()));
 	return res;
