@@ -1,52 +1,60 @@
 # System Architecture — `d2d3-cached-api`
 
-## High-Level Flow
+## High-Level System Diagram
 
 ```text
-[External Cron / Caller]
-        │  POST /api/records/sync (+ x-api-key)
-        ▼
-┌───────────────────────────────────────────────┐
-│ Cloudflare Worker: d2d3-cached-api (Hono)     │
-│                                               │
-│  ┌─────────────┐    ┌──────────────────────┐  │
-│  │ x-api-key   │───▶│ POST /api/records/sync│  │
-│  │ Middleware  │    │ (validate + enqueue) │  │
-│  └─────────────┘    └──────────┬───────────┘  │
-│                                │              │
-│  ┌─────────────┐               ▼              │
-│  │ GET /health │      [Cloudflare Queue:      │
-│  │ GET /api/   │       d2d3-sync-queue]      │
-│  │  records    │               │              │
-│  │ GET /api/   │               ▼              │
-│  │  records/   │    ┌──────────────────────┐  │
-│  │  latest     │    │ queue() Consumer     │  │
-│  └──────┬──────┘    │ 30s wait -> 3s poll  │  │
-│         │           └──────────┬───────────┘  │
-│         │                      │              │
-└─────────┼──────────────────────┼──────────────┘
-          │                      │
-          ▼                      ▼
-  [caches.default]      [set.or.th Overview]
-  (Edge Cache)           (HTML + cheerio)
-                                 │
-                   ┌─────────────┴─────────────┐
-                   ▼                           ▼
-            [Neon Postgres]          [Discord Webhook]
-            (d2d3_records)           (AM/PM Embeds)
+                       ┌──────────────────────────────────────┐
+                       │         Client / Cron Caller         │
+                       └───────┬──────────────────────┬───────┘
+                               │                      │
+          GET /api/records     │                      │ POST /api/records/sync
+          GET /api/records/    │                      │ (+ x-api-key header)
+              latest           ▼                      ▼
+┌─────────────────────────────────────────────────────────────────────────┐
+│                    Cloudflare Worker: d2d3-cached-api (Hono)            │
+│                                                                         │
+│  ┌─────────────────────────┐          ┌──────────────────────────────┐  │
+│  │ GET /api/records/latest │          │ x-api-key Auth Middleware    │  │
+│  │ (getLatestReadMode)     │          │ -> Enqueue to SYNC_QUEUE     │  │
+│  └───┬────────┬────────┬───┘          └──────────────┬───────────────┘  │
+│      │        │        │                             │                  │
+│   [sync]   [frozen]  [live-cache]                    ▼                  │
+│      │        │        │              ┌──────────────────────────────┐  │
+│      │        │        │              │ Cloudflare Queue Consumer    │  │
+│      │        │        │              │ 30s delay -> 3s poll loop    │  │
+│      │        │        │              └──────────────┬───────────────┘  │
+└──────┼────────┼────────┼─────────────────────────────┼──────────────────┘
+       │        │        │                             │
+       │        │        ▼                             │
+       │        │  [set.or.th Scrape]                  │
+       │        │  (Memory + 1-5s Cache)               │
+       │        │                                      │
+       │        ▼                                      │
+       │  [caches.default] ◀───────────────────────────┤
+       │  • ?mode=frozen (3600s)                       │
+       │  • ?mode=live-cache (1-5s)                    │
+       │  • /api/records?... (300s)                    │
+       │                                               │
+       ▼                                               ▼
+┌─────────────────────────────────────────────────────────────────────────┐
+│                 Neon Postgres (d2d3_records) + Discord                  │
+│  • Writes ONLY during sync-window (12:00:00-12:01:07 / 16:29:00-16:30:07)│
+│  • Read-only queries for frozen fallback & paginated /api/records       │
+└─────────────────────────────────────────────────────────────────────────┘
 ```
 
 ## Module Responsibilities
 
-| File              | Responsibility                                                                                   | Key Exports / Handlers                                                              |
+| File              | Responsibility                                                                                   | Key Functions & Types                                                               |
 | :---------------- | :----------------------------------------------------------------------------------------------- | :---------------------------------------------------------------------------------- |
-| `src/types.ts`    | Shared TypeScript types and Worker environment bindings                                          | `Env`, `SessionType`, `SyncQueueMessage`, `D2D3Row`, `ParsedSetData`, `YangonClock` |
-| `src/time.ts`     | `Asia/Yangon` clock formatting, session window rules, and async delay helper                     | `getYangonClock`, `toSeconds`, `detectSession`, `sleep`                             |
-| `src/set-sync.ts` | Scraping `set.or.th`, deriving 2D/3D, upserting Neon Postgres, Discord alerts, and cache updates | `fetchAndParseSet`, `syncSetSession`, `notifyDiscord`, `refreshCaches`              |
-| `src/index.ts`    | Hono HTTP routes, `x-api-key` auth guard, error handler, and Queue consumer entrypoint           | `app` (`fetch`), `queue`                                                            |
+| `src/types.ts`    | Shared TypeScript interfaces and Worker bindings                                                 | `Env`, `SessionType`, `SyncQueueMessage`, `D2D3Row`, `ParsedSetData`, `YangonClock` |
+| `src/time.ts`     | `Asia/Yangon` time conversion, session detection, and read-mode routing                          | `getYangonClock`, `toSeconds`, `detectSession`, `getLatestReadMode`, `sleep`        |
+| `src/set-sync.ts` | `set.or.th` HTML scraping, 2D/3D calculation, Neon DB upserts, Discord embeds, and cache updates | `fetchAndParseSet`, `syncSetSession`, `notifyDiscord`, `refreshCaches`              |
+| `src/index.ts`    | Hono HTTP router, `x-api-key` middleware, paginated query builder, and Queue consumer            | `app` (`fetch`), `queue`                                                            |
 
-## Why Cloudflare Queues + Cache-Aside?
+## Key Design Decisions
 
-- **Decoupled background polling:** `POST /api/records/sync` returns `202 Accepted` immediately while the `queue()` consumer runs the initial delay and repeated polling loop without holding open an HTTP request.
-- **Low-latency reads:** `GET /api/records/latest` and `GET /api/records` check `caches.default` first before querying Neon Postgres, and `refreshCaches` updates/invalidates those cache entries after each sync write.
-- **Protected write trigger:** Requiring `x-api-key` on `/api/records/sync` prevents unauthorized callers from enqueueing sync jobs while keeping read endpoints accessible.
+- **Zero DB writes outside sync windows:** Both `frozen` and `live-cache` paths are strictly read-only against Postgres (and `live-cache` bypasses Postgres completely on cache hits), preventing unnecessary database writes and compute usage outside market result windows.
+- **Dual-key edge caching on `/api/records/latest`:** Separating `?mode=frozen` (`3600`s TTL) from `?mode=live-cache` (`1`–`5`s TTL) prevents short-lived live scrapes from overwriting frozen session results and ensures instant transitions when entering `12:01:08` or `16:30:08`.
+- **Canonical cache keys on `/api/records`:** Query parameters (`page`, `limit`, `period`, `session`, `year`, `month`) are normalized into a fixed parameter order before checking `caches.default`, maximizing edge cache hit rates across clients.
+- **Asynchronous queue polling:** `POST /api/records/sync` validates `x-api-key` and returns `202 Accepted` immediately while the Cloudflare Queue consumer handles the 30-second startup delay and 3-second polling loop independently of client connection timeouts.

@@ -7,6 +7,20 @@
 - A **Neon Postgres** database with the `d2d3_records` table provisioned
 - (Optional) A **Discord Webhook URL** for morning/evening sync notifications
 
+## Project Structure
+
+```text
+src/
+├── types.ts       # Env bindings, D2D3Row, ParsedSetData, YangonClock, SyncQueueMessage
+├── time.ts        # Asia/Yangon clock, detectSession(), getLatestReadMode(), sleep()
+├── set-sync.ts    # fetchAndParseSet(), syncSetSession(), notifyDiscord(), refreshCaches()
+└── index.ts       # Hono routes, x-api-key middleware, and Queue consumer
+docs/
+├── SETUP.md
+├── CORE_LOGIC.md
+└── ARCHITECTURE.md
+```
+
 ## Project Configuration (`wrangler.jsonc`)
 
 Ensure `wrangler.jsonc` is at the project root with the `SYNC_QUEUE` producer/consumer binding and cache TTL variables configured:
@@ -41,7 +55,7 @@ Ensure `wrangler.jsonc` is at the project root with the `SYNC_QUEUE` producer/co
 
 ## Environment Variables & Secrets
 
-Configure secrets with Wrangler so they are encrypted in Cloudflare rather than committed to Git:
+Store sensitive values as encrypted Cloudflare secrets via Wrangler:
 
 ```bash
 npx wrangler secret put DATABASE_URL
@@ -49,19 +63,19 @@ npx wrangler secret put API_KEY
 npx wrangler secret put DISCORD_WEBHOOK_URL
 ```
 
-For local development (`.dev.vars` — do not commit this file):
+For local development (`.dev.vars` — keep out of version control):
 
 ```env
 DATABASE_URL=postgresql://user:password@host/dbname?sslmode=require
 LATEST_CACHE_TTL=3600
 ALL_CACHE_TTL=300
 DISCORD_WEBHOOK_URL=[https://discord.com/api/webhooks/](https://discord.com/api/webhooks/)...
-API_KEY=your-local-test-api-key
+API_KEY=d2d3_your_generated_secret_key
 ```
 
 ## Database Schema (`d2d3_records`)
 
-Create the `d2d3_records` table in Neon Postgres if it does not already exist:
+Run in Neon Postgres if the table is not yet created:
 
 ```sql
 CREATE TABLE IF NOT EXISTS d2d3_records (
@@ -83,48 +97,64 @@ CREATE TABLE IF NOT EXISTS d2d3_records (
 	status VARCHAR(20) NOT NULL DEFAULT 'active',
 	updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+CREATE INDEX IF NOT EXISTS idx_d2d3_records_date_desc ON d2d3_records (date DESC, id DESC);
 ```
 
 ## Provision Queue & Deploy
 
-1. Create the queue once per account (skip if `[code: 11009]` indicates it already exists):
+1. Create the queue once per Cloudflare account (skip if `[code: 11009]` indicates it already exists):
    ```bash
    npx wrangler queues create d2d3-sync-queue
    ```
-2. Type-check and deploy the Worker:
+2. Type-check and deploy:
    ```bash
    npx tsc --noEmit
    npx wrangler deploy --config wrangler.jsonc
    ```
 
-## Verification Checklist
+## Endpoints & Verification Checklist
 
-1. **Health check:**
+### 1. Health Check
 
-   ```bash
-   curl -s [https://d2d3-cached-api.d2d3.workers.dev/health](https://d2d3-cached-api.d2d3.workers.dev/health)
-   ```
+```bash
+curl -s [https://d2d3-cached-api.d2d3.workers.dev/health](https://d2d3-cached-api.d2d3.workers.dev/health)
+```
 
-   Expected: `{"status":"ok","timestamp":...}`
+Returns `{"status":"ok","timestamp":...}`.
 
-2. **Reject unauthorized sync (`401`):**
+### 2. Trigger Sync (Protected by `x-api-key`)
 
-   ```bash
-   curl -i -X POST "[https://d2d3-cached-api.d2d3.workers.dev/api/records/sync?session=pm](https://d2d3-cached-api.d2d3.workers.dev/api/records/sync?session=pm)"
-   ```
+- **Without key (expects `401 Unauthorized`):**
+  ```bash
+  curl -i -X POST "[https://d2d3-cached-api.d2d3.workers.dev/api/records/sync?session=pm](https://d2d3-cached-api.d2d3.workers.dev/api/records/sync?session=pm)"
+  ```
+- **With valid key (expects `202 Accepted` during valid window or manual `?session=am|pm`):**
+  ```bash
+  curl -i -X POST "[https://d2d3-cached-api.d2d3.workers.dev/api/records/sync?session=pm](https://d2d3-cached-api.d2d3.workers.dev/api/records/sync?session=pm)" \
+    -H "x-api-key: YOUR_API_KEY"
+  ```
 
-   Expected: `HTTP/2 401` with `{"error":"Unauthorized"}`
+### 3. Latest Record (Time-Window Aware)
 
-3. **Trigger authorized sync (`202` or `400` outside window):**
+```bash
+curl -s [https://d2d3-cached-api.d2d3.workers.dev/api/records/latest](https://d2d3-cached-api.d2d3.workers.dev/api/records/latest)
+```
 
-   ```bash
-   curl -i -X POST "[https://d2d3-cached-api.d2d3.workers.dev/api/records/sync?session=pm](https://d2d3-cached-api.d2d3.workers.dev/api/records/sync?session=pm)" \
-     -H "x-api-key: YOUR_API_KEY"
-   ```
+Returns the latest record using `sync-window`, `frozen`, or `live-cache` rules depending on current `Asia/Yangon` time.
 
-   Expected: `HTTP/2 202` when inside a valid window or manual session, and `HTTP/2 400` when outside AM/PM windows without `session`.
+### 4. Paginated & Filtered History
 
-4. **Stream live logs:**
-   ```bash
-   npx wrangler tail
-   ```
+```bash
+# Current week, page 1, 10 per page
+curl -s "[https://d2d3-cached-api.d2d3.workers.dev/api/records?period=week&page=1&limit=10](https://d2d3-cached-api.d2d3.workers.dev/api/records?period=week&page=1&limit=10)"
+
+# Specific year & month, PM sessions only
+curl -s "[https://d2d3-cached-api.d2d3.workers.dev/api/records?year=2026&month=12&session=pm&page=1&limit=20](https://d2d3-cached-api.d2d3.workers.dev/api/records?year=2026&month=12&session=pm&page=1&limit=20)"
+```
+
+### 5. Live Logs
+
+```bash
+npx wrangler tail
+```
