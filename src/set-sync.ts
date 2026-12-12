@@ -1,0 +1,217 @@
+import * as cheerio from 'cheerio';
+import { neon } from '@neondatabase/serverless';
+import type { D2D3Row, Env, ParsedSetData, SessionType, YangonClock } from './types';
+
+const SET_OVERVIEW_URL = 'https://www.set.or.th/en/market/product/stock/overview';
+
+export async function fetchAndParseSet(): Promise<ParsedSetData> {
+	const res = await fetch(SET_OVERVIEW_URL, {
+		headers: {
+			'User-Agent': 'Mozilla/5.0 (compatible; D2D3Worker/1.0)',
+		},
+	});
+
+	if (!res.ok) {
+		throw new Error(`SET fetch failed with status ${res.status}`);
+	}
+
+	const html = await res.text();
+	const $ = cheerio.load(html);
+
+	const table = $('table').eq(1);
+	const setRow = table.find('tbody').first().find('tr').eq(0);
+
+	const setLast = setRow.find('td').eq(1).find('div').first().text().trim();
+	const setValue = setRow.find('td').eq(7).find('div').first().text().trim();
+
+	const decimalPart = setLast.split('.')[1] ?? '';
+	const integerPart = setValue.split('.')[0] ?? '';
+
+	if (decimalPart.length < 2 || integerPart.length < 1) {
+		throw new Error(`Unexpected SET values: setLast="${setLast}", setValue="${setValue}"`);
+	}
+
+	const firstDigit = decimalPart[0];
+	const secondDigit = decimalPart[1];
+	const thirdDigit = integerPart[integerPart.length - 1];
+
+	return {
+		setLast,
+		setValue,
+		d2: `${secondDigit}${thirdDigit}`,
+		d3: `${firstDigit}${secondDigit}${thirdDigit}`,
+	};
+}
+
+export async function notifyDiscord(webhookUrl: string | undefined, title: string, row: D2D3Row, session: SessionType): Promise<void> {
+	if (!webhookUrl) return;
+
+	const isAm = session === 'am';
+	const d2 = isAm ? row.am_2d : row.pm_2d;
+	const d3 = isAm ? row.am_3d : row.pm_3d;
+	const setVal = isAm ? row.am_set : row.pm_set;
+	const valueVal = isAm ? row.am_value : row.pm_value;
+	const sessionTime = isAm ? row.am_time : row.pm_time;
+
+	const payload = {
+		content: title,
+		embeds: [
+			{
+				color: isAm ? 0x2ecc71 : 0x3498db,
+				fields: [
+					{ name: 'Date (MMT)', value: `${row.date} (${row.day})`, inline: true },
+					{ name: 'Session Time', value: sessionTime || '-', inline: true },
+					{ name: '2D / 3D', value: `**${d2}** / **${d3}**`, inline: true },
+					{ name: 'SET Last', value: setVal, inline: true },
+					{ name: 'SET Value', value: valueVal, inline: true },
+				],
+				timestamp: new Date().toISOString(),
+			},
+		],
+	};
+
+	const res = await fetch(webhookUrl, {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/json' },
+		body: JSON.stringify(payload),
+	});
+
+	if (!res.ok) {
+		const errText = await res.text();
+		throw new Error(`Discord webhook failed (${res.status}): ${errText}`);
+	}
+}
+
+export async function refreshCaches(
+	env: Env,
+	originUrl = 'https://d2d3-cached-api.d2d3.workers.dev',
+	knownLatest?: D2D3Row | null,
+): Promise<void> {
+	const cache = caches.default;
+	const latestKey = new Request(new URL('/api/records/latest', originUrl).toString(), { method: 'GET' });
+	const allKey = new Request(new URL('/api/records', originUrl).toString(), { method: 'GET' });
+	const ttl = Number(env.LATEST_CACHE_TTL || 3600);
+
+	let latest = knownLatest;
+	if (latest === undefined) {
+		const sql = neon(env.DATABASE_URL);
+		const rows = (await sql`
+			SELECT *
+			FROM d2d3_records
+			ORDER BY date DESC, id DESC
+			LIMIT 1
+		`) as D2D3Row[];
+		latest = rows[0] ?? null;
+	}
+
+	const latestResponse = new Response(
+		JSON.stringify({
+			data: latest,
+			cachedAt: new Date().toISOString(),
+		}),
+		{
+			status: 200,
+			headers: {
+				'Content-Type': 'application/json',
+				'Cache-Control': `public, max-age=${ttl}`,
+			},
+		},
+	);
+
+	await Promise.all([cache.put(latestKey, latestResponse), cache.delete(allKey)]);
+}
+
+export async function syncSetSession(env: Env, session: SessionType, clock: YangonClock, originUrl?: string): Promise<D2D3Row> {
+	const parsed = await fetchAndParseSet();
+	const sql = neon(env.DATABASE_URL);
+
+	const existingRows = (await sql`
+		SELECT * FROM d2d3_records WHERE date = ${clock.date} LIMIT 1
+	`) as D2D3Row[];
+
+	let saved: D2D3Row;
+	const actionLabel = session === 'am' ? 'Morning' : 'Evening';
+
+	if (existingRows.length > 0) {
+		const rows =
+			session === 'am'
+				? ((await sql`
+						UPDATE d2d3_records
+						SET
+							am_2d = ${parsed.d2},
+							am_3d = ${parsed.d3},
+							is_am = 1,
+							am_set = ${parsed.setLast},
+							am_value = ${parsed.setValue},
+							am_time = ${clock.time},
+							updated_at = NOW()
+						WHERE date = ${clock.date}
+						RETURNING *
+					`) as D2D3Row[])
+				: ((await sql`
+						UPDATE d2d3_records
+						SET
+							pm_2d = ${parsed.d2},
+							pm_3d = ${parsed.d3},
+							is_pm = 1,
+							pm_set = ${parsed.setLast},
+							pm_value = ${parsed.setValue},
+							pm_time = ${clock.time},
+							updated_at = NOW()
+						WHERE date = ${clock.date}
+						RETURNING *
+					`) as D2D3Row[]);
+
+		saved = rows[0];
+		await notifyDiscord(
+			env.DISCORD_WEBHOOK_URL,
+			`${actionLabel} - Update (MMT) : ${clock.date} ${clock.time} (3D: ${parsed.d3})`,
+			saved,
+			session,
+		);
+	} else {
+		const rows =
+			session === 'am'
+				? ((await sql`
+						INSERT INTO d2d3_records (
+							day, date,
+							am_2d, pm_2d, am_3d, pm_3d,
+							am_set, am_value, pm_set, pm_value,
+							is_am, is_pm, am_time, pm_time, status
+						)
+						VALUES (
+							${clock.day}, ${clock.date},
+							${parsed.d2}, '--', ${parsed.d3}, '---',
+							${parsed.setLast}, ${parsed.setValue}, '-', '-',
+							1, 0, ${clock.time}, '', 'active'
+						)
+						RETURNING *
+					`) as D2D3Row[])
+				: ((await sql`
+						INSERT INTO d2d3_records (
+							day, date,
+							am_2d, pm_2d, am_3d, pm_3d,
+							am_set, am_value, pm_set, pm_value,
+							is_am, is_pm, am_time, pm_time, status
+						)
+						VALUES (
+							${clock.day}, ${clock.date},
+							'--', ${parsed.d2}, '---', ${parsed.d3},
+							'-', '-', ${parsed.setLast}, ${parsed.setValue},
+							0, 1, '', ${clock.time}, 'active'
+						)
+						RETURNING *
+					`) as D2D3Row[]);
+
+		saved = rows[0];
+		await notifyDiscord(
+			env.DISCORD_WEBHOOK_URL,
+			`${actionLabel} - Create (MMT) : ${clock.date} ${clock.time} (3D: ${parsed.d3})`,
+			saved,
+			session,
+		);
+	}
+
+	await refreshCaches(env, originUrl, saved);
+	return saved;
+}

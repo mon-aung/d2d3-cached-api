@@ -1,0 +1,27 @@
+{
+	"name": "d2d3-cached-api",
+	"main": "src/index.ts",
+	"compatibility_date": "2026-12-11",
+	"observability": {
+		"enabled": true,
+	},
+	// Runs every 15 minutes during hours 00:00–04:59 UTC on Mon–Fri (09:00–13:59 JST)
+	"triggers": {
+		"crons": ["30 5 * * 1-5", "0 10 * * 1-5"],
+	},
+	"queues": {
+		"producers": [
+			{
+				"queue": "d2d3-sync-queue",
+				"binding": "SYNC_QUEUE",
+			},
+		],
+		"consumers": [
+			{
+				"queue": "d2d3-sync-queue",
+				"max_batch_size": 1,
+				"max_retries": 1,
+			},
+		],
+	},
+}
