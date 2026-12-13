@@ -5,10 +5,12 @@ import type { D2D3Row, Env, ParsedSetData, SessionType, YangonClock } from './ty
 const SET_OVERVIEW_URL = 'https://www.set.or.th/en/market/product/stock/overview';
 
 export async function fetchAndParseSet(): Promise<ParsedSetData> {
-	const res = await fetch(SET_OVERVIEW_URL, {
+	const res = await fetch('https://www.set.or.th/en/market/product/stock/overview', {
 		headers: {
-			'User-Agent': 'Mozilla/5.0 (compatible; D2D3Worker/1.0)',
+			'User-Agent': 'Mozilla/5.0 (compatible; D2D3SyncBot/1.0)',
+			Accept: 'text/html',
 		},
+		signal: AbortSignal.timeout(4_500), // Fail fast after 4.5s so fallback responds cleanly
 	});
 
 	if (!res.ok) {

@@ -2,15 +2,16 @@ import { Hono } from 'hono';
 import { neon } from '@neondatabase/serverless';
 import { syncSetSession } from './set-sync';
 import { detectSession, getYangonClock, sleep } from './time';
-import type { D2D3Row, Env, SessionType, SyncQueueMessage } from './types';
+import { coalesce, isUpstreamOpen, tripUpstreamCircuit } from './concurrency';
 import { fetchAndParseSet, syncSetSession, toLivePayload } from './set-sync';
-import { detectSession, getLatestReadMode, getYangonClock, sleep } from './time';
-import type { D2D3Row, Env, SessionType, SyncQueueMessage } from './types';
+import { detectSession, getLatestReadMode, getYangonClock } from './time';
+import type { D2D3Row, Env, SessionType } from './types';
 
 const INITIAL_DELAY_MS = 30_000;
 const POLL_INTERVAL_MS = 3_000;
 const MANUAL_TEST_MAX_ITERATIONS = 5;
 const LIVE_CACHE_SECONDS = 2; // Set to 1 for 1s cache updates, or 5 for 5s cache updates
+const LIVE_SWR_SECONDS = 12;
 
 const app = new Hono<{ Bindings: Env }>();
 
@@ -96,14 +97,15 @@ app.get('/api/records/live', async (c) => {
 	const cache = caches.default;
 	const clock = getYangonClock();
 	const mode = getLatestReadMode(clock);
+
 	const frozenCacheKey = new Request(new URL('/api/records/live?mode=frozen', c.req.url).toString(), { method: 'GET' });
 
-	// 1. 12:00:00–12:01:07 & 16:29:00–16:30:07 -> write DB, update caches, return live-shaped payload
+	// 1. Sync Window: coalesce DB writes across concurrent requests
 	if (mode === 'sync-window') {
 		const session = detectSession(clock);
 		if (session) {
 			try {
-				const saved = await syncSetSession(c.env, session, clock, c.req.url);
+				const saved = await coalesce(`sync:${clock.date}:${session}`, () => syncSetSession(c.env, session, clock, c.req.url));
 				return c.json(
 					{
 						data: toLivePayload(saved, clock),
@@ -115,7 +117,7 @@ app.get('/api/records/live', async (c) => {
 					200,
 				);
 			} catch (err) {
-				console.error('live sync-window write failed, falling back to frozen cache:', err);
+				console.error('sync-window failed, serving frozen cache:', err);
 			}
 		}
 
@@ -123,20 +125,23 @@ app.get('/api/records/live', async (c) => {
 		if (cached) return cached;
 	}
 
-	// 2. 12:01:08–13:00:00 & 16:30:08–17:30:00 -> frozen cached result in live response format
+	// 2. Frozen Window: serve edge cache; coalesce DB read on cache miss
 	if (mode === 'frozen') {
 		const cached = await cache.match(frozenCacheKey);
 		if (cached) return cached;
 
-		const sql = neon(c.env.DATABASE_URL);
-		const rows = (await sql`
-			SELECT * FROM d2d3_records ORDER BY date DESC, id DESC LIMIT 1
-		`) as D2D3Row[];
+		const latestRow = await coalesce(`db:latest:${clock.date}`, async () => {
+			const sql = neon(c.env.DATABASE_URL);
+			const rows = (await sql`
+				SELECT * FROM d2d3_records ORDER BY date DESC, id DESC LIMIT 1
+			`) as D2D3Row[];
+			return rows[0] ?? null;
+		});
 
 		const ttl = Number(c.env.LATEST_CACHE_TTL || 3600);
 		const fallbackRes = new Response(
 			JSON.stringify({
-				data: toLivePayload(rows[0] ?? null, clock),
+				data: toLivePayload(latestRow, clock),
 				source: 'db-readonly-fallback',
 				mode,
 				yangonTime: `${clock.date} ${clock.time}`,
@@ -146,7 +151,7 @@ app.get('/api/records/live', async (c) => {
 				status: 200,
 				headers: {
 					'Content-Type': 'application/json',
-					'Cache-Control': `public, max-age=${ttl}`,
+					'Cache-Control': `public, max-age=${ttl}, stale-while-revalidate=60`,
 				},
 			},
 		);
@@ -155,14 +160,18 @@ app.get('/api/records/live', async (c) => {
 		return fallbackRes;
 	}
 
-	// 3. Otherwise -> live scrape from set.or.th, 1–5s cache, no DB write
+	// 3. Live-Cache Window: edge cache + singleflight scrape + DB fallback (never 503)
 	const liveCacheKey = new Request(new URL('/api/records/live?mode=live-cache', c.req.url).toString(), { method: 'GET' });
 
 	const cachedLive = await cache.match(liveCacheKey);
 	if (cachedLive) return cachedLive;
 
 	try {
-		const parsed = await fetchAndParseSet();
+		if (!isUpstreamOpen()) {
+			throw new Error('Upstream circuit open (cooldown active)');
+		}
+
+		const parsed = await coalesce('set:live-scrape', () => fetchAndParseSet());
 		const sessionHint: SessionType = clock.secondsSinceMidnight < 13 * 3600 ? 'am' : 'pm';
 
 		const liveRes = new Response(
@@ -187,7 +196,7 @@ app.get('/api/records/live', async (c) => {
 				status: 200,
 				headers: {
 					'Content-Type': 'application/json',
-					'Cache-Control': `public, max-age=${LIVE_CACHE_SECONDS}`,
+					'Cache-Control': `public, max-age=${LIVE_CACHE_SECONDS}, stale-while-revalidate=${LIVE_SWR_SECONDS}`,
 				},
 			},
 		);
@@ -195,23 +204,38 @@ app.get('/api/records/live', async (c) => {
 		c.executionCtx.waitUntil(cache.put(liveCacheKey, liveRes.clone()));
 		return liveRes;
 	} catch (err) {
-		console.error('Live SET scrape failed, falling back to latest DB row in live shape:', err);
+		console.error('Live scrape skipped/failed, returning DB fallback:', err);
+		if (isUpstreamOpen()) {
+			tripUpstreamCircuit(30_000); // Pause upstream scrapes for 30s on failure
+		}
 
-		const sql = neon(c.env.DATABASE_URL);
-		const rows = (await sql`
-			SELECT * FROM d2d3_records ORDER BY date DESC, id DESC LIMIT 1
-		`) as D2D3Row[];
+		const fallbackRow = await coalesce('db:latest:fallback', async () => {
+			const sql = neon(c.env.DATABASE_URL);
+			const rows = (await sql`
+				SELECT * FROM d2d3_records ORDER BY date DESC, id DESC LIMIT 1
+			`) as D2D3Row[];
+			return rows[0] ?? null;
+		});
 
-		return c.json(
-			{
-				data: toLivePayload(rows[0] ?? null, clock),
-				source: 'db-error-fallback',
+		const fallbackRes = new Response(
+			JSON.stringify({
+				data: toLivePayload(fallbackRow, clock),
+				source: 'db-live-fallback',
 				mode,
 				yangonTime: `${clock.date} ${clock.time}`,
 				cachedAt: new Date().toISOString(),
+			}),
+			{
+				status: 200,
+				headers: {
+					'Content-Type': 'application/json',
+					'Cache-Control': 'public, max-age=5, stale-while-revalidate=15',
+				},
 			},
-			200,
 		);
+
+		c.executionCtx.waitUntil(cache.put(liveCacheKey, fallbackRes.clone()));
+		return fallbackRes;
 	}
 });
 
