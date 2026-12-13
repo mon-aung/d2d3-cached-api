@@ -406,8 +406,14 @@ app.post('/api/records/sync', async (c) => {
 });
 
 app.onError((err, c) => {
-	console.error('Worker error:', err);
-	return c.json({ error: err instanceof Error ? err.message : 'Internal Server Error' }, 500);
+	console.error('Unhandled Worker error:', err);
+	return c.json(
+		{
+			error: 'Internal server error',
+			message: err instanceof Error ? err.message : 'Unknown error',
+		},
+		500,
+	);
 });
 
 export default {
