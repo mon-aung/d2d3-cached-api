@@ -88,10 +88,7 @@ export async function refreshCaches(
 	knownLatest?: D2D3Row | null,
 ): Promise<void> {
 	const cache = caches.default;
-	const frozenKey = new Request(new URL('/api/records/latest?mode=frozen', originUrl).toString(), {
-		method: 'GET',
-	});
-	const allKey = new Request(new URL('/api/records', originUrl).toString(), { method: 'GET' });
+	const clock = getYangonClock();
 	const ttl = Number(env.LATEST_CACHE_TTL || 3600);
 
 	let latest = knownLatest;
@@ -100,17 +97,25 @@ export async function refreshCaches(
 		const rows = (await sql`
 			SELECT *
 			FROM d2d3_records
-			ORDER BY date DESC, id DESC
+			WHERE date = ${clock.date}
 			LIMIT 1
 		`) as D2D3Row[];
 		latest = rows[0] ?? null;
 	}
 
-	const frozenResponse = new Response(
+	const todayKey = new Request(new URL(`/api/records/today?date=${clock.date}`, originUrl).toString(), { method: 'GET' });
+	const frozenLiveKey = new Request(new URL('/api/records/live?mode=frozen', originUrl).toString(), { method: 'GET' });
+	const allKey = new Request(new URL('/api/records', originUrl).toString(), { method: 'GET' });
+
+	const nowIso = new Date().toISOString();
+
+	const todayResponse = new Response(
 		JSON.stringify({
 			data: latest,
 			source: 'db-synced',
-			cachedAt: new Date().toISOString(),
+			date: clock.date,
+			yangonTime: `${clock.date} ${clock.time}`,
+			cachedAt: nowIso,
 		}),
 		{
 			status: 200,
@@ -121,7 +126,24 @@ export async function refreshCaches(
 		},
 	);
 
-	await Promise.all([cache.put(frozenKey, frozenResponse), cache.delete(allKey)]);
+	const frozenLiveResponse = new Response(
+		JSON.stringify({
+			data: toLivePayload(latest, clock),
+			source: 'db-synced',
+			mode: 'frozen',
+			yangonTime: `${clock.date} ${clock.time}`,
+			cachedAt: nowIso,
+		}),
+		{
+			status: 200,
+			headers: {
+				'Content-Type': 'application/json',
+				'Cache-Control': `public, max-age=${ttl}`,
+			},
+		},
+	);
+
+	await Promise.all([cache.put(todayKey, todayResponse), cache.put(frozenLiveKey, frozenLiveResponse), cache.delete(allKey)]);
 }
 
 export async function syncSetSession(env: Env, session: SessionType, clock: YangonClock, originUrl?: string): Promise<D2D3Row> {
@@ -217,4 +239,33 @@ export async function syncSetSession(env: Env, session: SessionType, clock: Yang
 
 	await refreshCaches(env, originUrl, saved);
 	return saved;
+}
+
+export interface LivePayload {
+	date: string;
+	day: string;
+	session: SessionType;
+	time: string;
+	d2: string;
+	d3: string;
+	set_last: string;
+	set_value: string;
+}
+
+export function toLivePayload(row: D2D3Row | null, clock: YangonClock): LivePayload | null {
+	if (!row) return null;
+
+	const hasPm = row.is_pm === 1 || (row.pm_2d && row.pm_2d !== '--');
+	const usePm = hasPm || clock.secondsSinceMidnight >= 13 * 3600;
+
+	return {
+		date: row.date,
+		day: row.day || clock.day,
+		session: usePm ? 'pm' : 'am',
+		time: (usePm ? row.pm_time : row.am_time) || clock.time,
+		d2: (usePm ? row.pm_2d : row.am_2d) || '--',
+		d3: (usePm ? row.pm_3d : row.am_3d) || '---',
+		set_last: (usePm ? row.pm_set : row.am_set) || '-',
+		set_value: (usePm ? row.pm_value : row.am_value) || '-',
+	};
 }

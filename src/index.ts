@@ -3,7 +3,7 @@ import { neon } from '@neondatabase/serverless';
 import { syncSetSession } from './set-sync';
 import { detectSession, getYangonClock, sleep } from './time';
 import type { D2D3Row, Env, SessionType, SyncQueueMessage } from './types';
-import { fetchAndParseSet, syncSetSession } from './set-sync';
+import { fetchAndParseSet, syncSetSession, toLivePayload } from './set-sync';
 import { detectSession, getLatestReadMode, getYangonClock, sleep } from './time';
 import type { D2D3Row, Env, SessionType, SyncQueueMessage } from './types';
 
@@ -24,13 +24,13 @@ app.use('/api/records/sync', async (c, next) => {
 
 app.get('/health', (c) => c.json({ status: 'ok', timestamp: Date.now() }));
 
-app.get('/api/records/latest', async (c) => {
+app.get('/api/records/today', async (c) => {
 	const cache = caches.default;
 	const clock = getYangonClock();
 	const mode = getLatestReadMode(clock);
-	const frozenCacheKey = new Request(new URL('/api/records/latest?mode=frozen', c.req.url).toString(), { method: 'GET' });
+	const todayCacheKey = new Request(new URL(`/api/records/today?date=${clock.date}`, c.req.url).toString(), { method: 'GET' });
 
-	// 1. 12:00:00–12:01:07 & 16:29:00–16:30:07 -> store on DB and update cache on every request
+	// 1. During active sync windows (12:00:00–12:01:07 & 16:29:00–16:30:07), write DB + refresh cache
 	if (mode === 'sync-window') {
 		const session = detectSession(clock);
 		if (session) {
@@ -41,13 +41,81 @@ app.get('/api/records/latest', async (c) => {
 						data: saved,
 						source: 'db-synced',
 						mode,
+						date: clock.date,
 						yangonTime: `${clock.date} ${clock.time}`,
 						cachedAt: new Date().toISOString(),
 					},
 					200,
 				);
 			} catch (err) {
-				console.error('sync-window write failed, falling back to frozen cache:', err);
+				console.error('today sync-window write failed, falling back to cache:', err);
+			}
+		}
+	}
+
+	// 2. Serve cached today record if present
+	const cached = await cache.match(todayCacheKey);
+	if (cached) return cached;
+
+	// 3. Cache miss: query ONLY today's date from DB (no live scrape; return data: null if empty)
+	const sql = neon(c.env.DATABASE_URL);
+	const rows = (await sql`
+		SELECT *
+		FROM d2d3_records
+		WHERE date = ${clock.date}
+		LIMIT 1
+	`) as D2D3Row[];
+
+	const todayRow = rows[0] ?? null;
+	// Use short TTL (e.g., 15s) when empty so newly synced data appears quickly; full TTL once populated
+	const ttl = todayRow ? Number(c.env.LATEST_CACHE_TTL || 3600) : 15;
+
+	const res = new Response(
+		JSON.stringify({
+			data: todayRow,
+			source: todayRow ? 'db-today' : 'db-today-empty',
+			mode,
+			date: clock.date,
+			yangonTime: `${clock.date} ${clock.time}`,
+			cachedAt: new Date().toISOString(),
+		}),
+		{
+			status: 200,
+			headers: {
+				'Content-Type': 'application/json',
+				'Cache-Control': `public, max-age=${ttl}`,
+			},
+		},
+	);
+
+	c.executionCtx.waitUntil(cache.put(todayCacheKey, res.clone()));
+	return res;
+});
+
+app.get('/api/records/live', async (c) => {
+	const cache = caches.default;
+	const clock = getYangonClock();
+	const mode = getLatestReadMode(clock);
+	const frozenCacheKey = new Request(new URL('/api/records/live?mode=frozen', c.req.url).toString(), { method: 'GET' });
+
+	// 1. 12:00:00–12:01:07 & 16:29:00–16:30:07 -> write DB, update caches, return live-shaped payload
+	if (mode === 'sync-window') {
+		const session = detectSession(clock);
+		if (session) {
+			try {
+				const saved = await syncSetSession(c.env, session, clock, c.req.url);
+				return c.json(
+					{
+						data: toLivePayload(saved, clock),
+						source: 'db-synced',
+						mode,
+						yangonTime: `${clock.date} ${clock.time}`,
+						cachedAt: new Date().toISOString(),
+					},
+					200,
+				);
+			} catch (err) {
+				console.error('live sync-window write failed, falling back to frozen cache:', err);
 			}
 		}
 
@@ -55,12 +123,11 @@ app.get('/api/records/latest', async (c) => {
 		if (cached) return cached;
 	}
 
-	// 2. 12:01:08–13:00:00 & 16:30:08–17:30:00 -> return the cached result from the sync window
+	// 2. 12:01:08–13:00:00 & 16:30:08–17:30:00 -> frozen cached result in live response format
 	if (mode === 'frozen') {
 		const cached = await cache.match(frozenCacheKey);
 		if (cached) return cached;
 
-		// Cache miss fallback: read from DB (no write) and populate ?mode=frozen cache
 		const sql = neon(c.env.DATABASE_URL);
 		const rows = (await sql`
 			SELECT * FROM d2d3_records ORDER BY date DESC, id DESC LIMIT 1
@@ -69,7 +136,7 @@ app.get('/api/records/latest', async (c) => {
 		const ttl = Number(c.env.LATEST_CACHE_TTL || 3600);
 		const fallbackRes = new Response(
 			JSON.stringify({
-				data: rows[0] ?? null,
+				data: toLivePayload(rows[0] ?? null, clock),
 				source: 'db-readonly-fallback',
 				mode,
 				yangonTime: `${clock.date} ${clock.time}`,
@@ -88,8 +155,8 @@ app.get('/api/records/latest', async (c) => {
 		return fallbackRes;
 	}
 
-	// 3. Otherwise -> live scrape from set.or.th, cache for 1–5s, do NOT store on DB
-	const liveCacheKey = new Request(new URL('/api/records/latest?mode=live-cache', c.req.url).toString(), { method: 'GET' });
+	// 3. Otherwise -> live scrape from set.or.th, 1–5s cache, no DB write
+	const liveCacheKey = new Request(new URL('/api/records/live?mode=live-cache', c.req.url).toString(), { method: 'GET' });
 
 	const cachedLive = await cache.match(liveCacheKey);
 	if (cachedLive) return cachedLive;
@@ -128,7 +195,7 @@ app.get('/api/records/latest', async (c) => {
 		c.executionCtx.waitUntil(cache.put(liveCacheKey, liveRes.clone()));
 		return liveRes;
 	} catch (err) {
-		console.error('Live SET scrape failed, falling back to latest DB row:', err);
+		console.error('Live SET scrape failed, falling back to latest DB row in live shape:', err);
 
 		const sql = neon(c.env.DATABASE_URL);
 		const rows = (await sql`
@@ -137,7 +204,7 @@ app.get('/api/records/latest', async (c) => {
 
 		return c.json(
 			{
-				data: rows[0] ?? null,
+				data: toLivePayload(rows[0] ?? null, clock),
 				source: 'db-error-fallback',
 				mode,
 				yangonTime: `${clock.date} ${clock.time}`,
