@@ -106,7 +106,7 @@ export async function refreshCaches(
 	}
 
 	const todayKey = new Request(new URL(`/api/records/today?date=${clock.date}`, originUrl).toString(), { method: 'GET' });
-	const frozenLiveKey = new Request(new URL('/api/records/live?mode=frozen', originUrl).toString(), { method: 'GET' });
+	const frozenLiveKey = new Request(new URL(`/api/records/live?mode=frozen&date=${clock.date}`, originUrl).toString(), { method: 'GET' });
 	const allKey = new Request(new URL('/api/records', originUrl).toString(), { method: 'GET' });
 
 	const nowIso = new Date().toISOString();
@@ -131,8 +131,9 @@ export async function refreshCaches(
 	const frozenLiveResponse = new Response(
 		JSON.stringify({
 			data: toLivePayload(latest, clock),
-			source: 'db-synced',
+			source: latest ? 'db-synced' : 'db-today-empty',
 			mode: 'frozen',
+			date: clock.date,
 			yangonTime: `${clock.date} ${clock.time}`,
 			cachedAt: nowIso,
 		}),
@@ -140,7 +141,7 @@ export async function refreshCaches(
 			status: 200,
 			headers: {
 				'Content-Type': 'application/json',
-				'Cache-Control': `public, max-age=${ttl}`,
+				'Cache-Control': `public, max-age=${ttl}, stale-while-revalidate=30`,
 			},
 		},
 	);

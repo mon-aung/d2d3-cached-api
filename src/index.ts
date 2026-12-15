@@ -98,26 +98,33 @@ app.get('/api/records/live', async (c) => {
 	const clock = getYangonClock();
 	const mode = getLatestReadMode(clock);
 
-	const frozenCacheKey = new Request(new URL('/api/records/live?mode=frozen', c.req.url).toString(), { method: 'GET' });
+	// Date-scoped frozen key prevents serving yesterday's frozen entry across midnight
+	const frozenCacheKey = new Request(
+		new URL(`/api/records/live?mode=frozen&date=${clock.date}`, c.req.url).toString(),
+		{ method: 'GET' },
+	);
 
 	// 1. Sync Window: coalesce DB writes across concurrent requests
 	if (mode === 'sync-window') {
 		const session = detectSession(clock);
 		if (session) {
 			try {
-				const saved = await coalesce(`sync:${clock.date}:${session}`, () => syncSetSession(c.env, session, clock, c.req.url));
+				const saved = await coalesce(`sync:${clock.date}:${session}`, () =>
+					syncSetSession(c.env, session, clock, c.req.url),
+				);
 				return c.json(
 					{
 						data: toLivePayload(saved, clock),
 						source: 'db-synced',
 						mode,
+						date: clock.date,
 						yangonTime: `${clock.date} ${clock.time}`,
 						cachedAt: new Date().toISOString(),
 					},
 					200,
 				);
 			} catch (err) {
-				console.error('sync-window failed, serving frozen cache:', err);
+				console.error('sync-window failed, serving today frozen cache if present:', err);
 			}
 		}
 
@@ -125,25 +132,29 @@ app.get('/api/records/live', async (c) => {
 		if (cached) return cached;
 	}
 
-	// 2. Frozen Window: serve edge cache; coalesce DB read on cache miss
+	// 2. Frozen Window: serve today's edge cache; query ONLY today's date on cache miss
 	if (mode === 'frozen') {
 		const cached = await cache.match(frozenCacheKey);
 		if (cached) return cached;
 
-		const latestRow = await coalesce(`db:latest:${clock.date}`, async () => {
+		const todayRow = await coalesce(`db:today:${clock.date}`, async () => {
 			const sql = neon(c.env.DATABASE_URL);
 			const rows = (await sql`
-				SELECT * FROM d2d3_records ORDER BY date DESC, id DESC LIMIT 1
+				SELECT *
+				FROM d2d3_records
+				WHERE date = ${clock.date}
+				LIMIT 1
 			`) as D2D3Row[];
 			return rows[0] ?? null;
 		});
 
-		const ttl = Number(c.env.LATEST_CACHE_TTL || 3600);
-		const fallbackRes = new Response(
+		const ttl = todayRow ? Number(c.env.LATEST_CACHE_TTL || 3600) : 15;
+		const frozenRes = new Response(
 			JSON.stringify({
-				data: toLivePayload(latestRow, clock),
-				source: 'db-readonly-fallback',
+				data: toLivePayload(todayRow, clock),
+				source: todayRow ? 'db-today-frozen' : 'db-today-empty',
 				mode,
+				date: clock.date,
 				yangonTime: `${clock.date} ${clock.time}`,
 				cachedAt: new Date().toISOString(),
 			}),
@@ -151,17 +162,20 @@ app.get('/api/records/live', async (c) => {
 				status: 200,
 				headers: {
 					'Content-Type': 'application/json',
-					'Cache-Control': `public, max-age=${ttl}, stale-while-revalidate=60`,
+					'Cache-Control': `public, max-age=${ttl}, stale-while-revalidate=30`,
 				},
 			},
 		);
 
-		c.executionCtx.waitUntil(cache.put(frozenCacheKey, fallbackRes.clone()));
-		return fallbackRes;
+		c.executionCtx.waitUntil(cache.put(frozenCacheKey, frozenRes.clone()));
+		return frozenRes;
 	}
 
-	// 3. Live-Cache Window: edge cache + singleflight scrape + DB fallback (never 503)
-	const liveCacheKey = new Request(new URL('/api/records/live?mode=live-cache', c.req.url).toString(), { method: 'GET' });
+	// 3. Live-Cache Window: edge cache + singleflight scrape + today-only DB fallback (never yesterday, never 503)
+	const liveCacheKey = new Request(
+		new URL(`/api/records/live?mode=live-cache&date=${clock.date}`, c.req.url).toString(),
+		{ method: 'GET' },
+	);
 
 	const cachedLive = await cache.match(liveCacheKey);
 	if (cachedLive) return cachedLive;
@@ -188,6 +202,7 @@ app.get('/api/records/live', async (c) => {
 				},
 				source: 'set-live-cache',
 				mode,
+				date: clock.date,
 				cacheTtlSeconds: LIVE_CACHE_SECONDS,
 				yangonTime: `${clock.date} ${clock.time}`,
 				cachedAt: new Date().toISOString(),
@@ -204,24 +219,28 @@ app.get('/api/records/live', async (c) => {
 		c.executionCtx.waitUntil(cache.put(liveCacheKey, liveRes.clone()));
 		return liveRes;
 	} catch (err) {
-		console.error('Live scrape skipped/failed, returning DB fallback:', err);
+		console.error('Live scrape skipped/failed, checking today-only DB row:', err);
 		if (isUpstreamOpen()) {
-			tripUpstreamCircuit(30_000); // Pause upstream scrapes for 30s on failure
+			tripUpstreamCircuit(30_000);
 		}
 
-		const fallbackRow = await coalesce('db:latest:fallback', async () => {
+		const todayRow = await coalesce(`db:today:${clock.date}`, async () => {
 			const sql = neon(c.env.DATABASE_URL);
 			const rows = (await sql`
-				SELECT * FROM d2d3_records ORDER BY date DESC, id DESC LIMIT 1
+				SELECT *
+				FROM d2d3_records
+				WHERE date = ${clock.date}
+				LIMIT 1
 			`) as D2D3Row[];
 			return rows[0] ?? null;
 		});
 
 		const fallbackRes = new Response(
 			JSON.stringify({
-				data: toLivePayload(fallbackRow, clock),
-				source: 'db-live-fallback',
+				data: toLivePayload(todayRow, clock),
+				source: todayRow ? 'db-today-fallback' : 'db-today-empty',
 				mode,
+				date: clock.date,
 				yangonTime: `${clock.date} ${clock.time}`,
 				cachedAt: new Date().toISOString(),
 			}),
@@ -229,7 +248,7 @@ app.get('/api/records/live', async (c) => {
 				status: 200,
 				headers: {
 					'Content-Type': 'application/json',
-					'Cache-Control': 'public, max-age=5, stale-while-revalidate=15',
+					'Cache-Control': 'public, max-age=5, stale-while-revalidate=10',
 				},
 			},
 		);
