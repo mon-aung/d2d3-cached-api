@@ -40,6 +40,8 @@ export type ParsedSetData = {
 	setValue: string;
 	d2: string;
 	d3: string;
+	marketStatus: string; // e.g., "Open", "Closed", "Pre-Open I", "Intermission"
+	isMarketOpen: boolean;
 };
 
 export type YangonClock = {

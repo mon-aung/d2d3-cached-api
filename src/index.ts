@@ -99,19 +99,14 @@ app.get('/api/records/live', async (c) => {
 	const mode = getLatestReadMode(clock);
 
 	// Date-scoped frozen key prevents serving yesterday's frozen entry across midnight
-	const frozenCacheKey = new Request(
-		new URL(`/api/records/live?mode=frozen&date=${clock.date}`, c.req.url).toString(),
-		{ method: 'GET' },
-	);
+	const frozenCacheKey = new Request(new URL(`/api/records/live?mode=frozen&date=${clock.date}`, c.req.url).toString(), { method: 'GET' });
 
 	// 1. Sync Window: coalesce DB writes across concurrent requests
 	if (mode === 'sync-window') {
 		const session = detectSession(clock);
 		if (session) {
 			try {
-				const saved = await coalesce(`sync:${clock.date}:${session}`, () =>
-					syncSetSession(c.env, session, clock, c.req.url),
-				);
+				const saved = await coalesce(`sync:${clock.date}:${session}`, () => syncSetSession(c.env, session, clock, c.req.url));
 				return c.json(
 					{
 						data: toLivePayload(saved, clock),
@@ -172,10 +167,9 @@ app.get('/api/records/live', async (c) => {
 	}
 
 	// 3. Live-Cache Window: edge cache + singleflight scrape + today-only DB fallback (never yesterday, never 503)
-	const liveCacheKey = new Request(
-		new URL(`/api/records/live?mode=live-cache&date=${clock.date}`, c.req.url).toString(),
-		{ method: 'GET' },
-	);
+	const liveCacheKey = new Request(new URL(`/api/records/live?mode=live-cache&date=${clock.date}`, c.req.url).toString(), {
+		method: 'GET',
+	});
 
 	const cachedLive = await cache.match(liveCacheKey);
 	if (cachedLive) return cachedLive;
@@ -199,6 +193,8 @@ app.get('/api/records/live', async (c) => {
 					d3: parsed.d3,
 					set_last: parsed.setLast,
 					set_value: parsed.setValue,
+					market_status: parsed.marketStatus,
+					is_market_open: parsed.isMarketOpen,
 				},
 				source: 'set-live-cache',
 				mode,

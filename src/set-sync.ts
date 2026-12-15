@@ -2,15 +2,58 @@ import * as cheerio from 'cheerio';
 import { neon } from '@neondatabase/serverless';
 import type { D2D3Row, Env, ParsedSetData, SessionType, YangonClock } from './types';
 
-const SET_OVERVIEW_URL = 'https://www.set.or.th/en/market/product/stock/overview';
+const PAGE_URL = 'https://www.set.or.th/en/market/product/stock/overview';
+
+export interface ParsedSetData {
+	setLast: string;
+	setValue: string;
+	d2: string;
+	d3: string;
+	marketStatus: string;
+	isMarketOpen: boolean;
+}
+
+function parseSetStatus(html: string): string | null {
+	const script = html.match(/window\.__NUXT__=\(function\(([^)]*)\)([\s\S]*?)<\/script>/);
+	if (!script) return null;
+	const [, paramList, rest] = script;
+
+	const end = rest.lastIndexOf('))');
+	const params = paramList.split(',');
+
+	// Find where the argument list starts: there must be one value per parameter
+	let start = rest.lastIndexOf('}(', end);
+	let args: string[] = [];
+	while (start >= 0) {
+		args = rest.slice(start + 2, end).match(/"(?:\\.|[^"\\])*"|[^,]+/g) ?? [];
+		if (args.length === params.length) break;
+		start = rest.lastIndexOf('}(', start - 1);
+	}
+	if (start < 0) return null;
+
+	const vars = new Map(params.map((name, i) => [name, args[i]]));
+	const resolve = (token: string): string | null => {
+		const raw = vars.get(token) ?? token;
+		return raw.startsWith('"') ? (JSON.parse(raw) as string) : null;
+	};
+
+	// Take the status from the SET index row only
+	const rows = rest.slice(0, start).matchAll(/symbol:([^,{}]+),[^{}]*?marketStatus:([^,{}]+),/g);
+	for (const [, symbol, status] of rows) {
+		if (resolve(symbol) === 'SET') return resolve(status);
+	}
+	return null;
+}
 
 export async function fetchAndParseSet(): Promise<ParsedSetData> {
-	const res = await fetch('https://www.set.or.th/en/market/product/stock/overview', {
+	const signal = AbortSignal.timeout(4_500);
+
+	const res = await fetch(PAGE_URL, {
 		headers: {
 			'User-Agent': 'Mozilla/5.0 (compatible; D2D3SyncBot/1.0)',
 			Accept: 'text/html',
 		},
-		signal: AbortSignal.timeout(4_500), // Fail fast after 4.5s so fallback responds cleanly
+		signal: signal, // Fail fast after 4.5s so fallback responds cleanly
 	});
 
 	if (!res.ok) {
@@ -37,11 +80,16 @@ export async function fetchAndParseSet(): Promise<ParsedSetData> {
 	const secondDigit = decimalPart[1];
 	const thirdDigit = integerPart[integerPart.length - 1];
 
+	const marketStatus = parseSetStatus(html);
+	const isMarketOpen = marketStatus === null ? null : /^Open ?[12]$/i.test(marketStatus);
+
 	return {
 		setLast,
 		setValue,
 		d2: `${secondDigit}${thirdDigit}`,
 		d3: `${firstDigit}${secondDigit}${thirdDigit}`,
+		marketStatus,
+		isMarketOpen,
 	};
 }
 
